@@ -260,10 +260,12 @@ export const Admin = () => {
         return true;
       } else {
         const msg = data.error || (isAr ? 'تعذّر التحقق من رمز المالك.' : 'Failed to verify owner secret.');
-        if (res.status === 401 || res.status === 500) {
+        const isAuthError = res.status === 401 || (typeof msg === 'string' && msg.includes('ADMIN_SECRET is not configured'));
+        if (isAuthError) {
           handleLogout();
           setAuthError(msg);
         } else {
+          setAuthError(msg);
           alert(msg);
         }
         return false;

@@ -204,7 +204,55 @@ function buildStats(licenses: Record<string, any>, pendingRequestsCount: number,
     };
 }
 
+async function mgetChunked(keys: string[], chunkSize = 100): Promise<any[]> {
+    const results: any[] = [];
+    for (let i = 0; i < keys.length; i += chunkSize) {
+        const chunk = keys.slice(i, i + chunkSize);
+        const vals = await kv.mget<any[]>(...chunk);
+        results.push(...vals);
+    }
+    return results;
+}
+
+function safeParseRecord(raw: any): any {
+    if (!raw) return null;
+    if (typeof raw === 'object') return raw;
+    if (typeof raw === 'string') {
+        try {
+            return JSON.parse(raw);
+        } catch {
+            return null;
+        }
+    }
+    return null;
+}
+
+function sanitizeKvError(err: unknown): string {
+    const msg = err instanceof Error ? err.message : String(err);
+    const lower = msg.toLowerCase();
+    if (lower.includes('missing required environment') || lower.includes('kv_rest_api_url') || lower.includes('kv_rest_api_token')) {
+        return 'KV error: Missing KV_REST_API_URL or KV_REST_API_TOKEN in Vercel.';
+    }
+    if (lower.includes('unauthorized') || lower.includes('wrongpass') || lower.includes('401')) {
+        return 'KV error: Invalid KV_REST_API_TOKEN (authentication failed).';
+    }
+    if (lower.includes('limit') || lower.includes('quota') || lower.includes('max requests') || lower.includes('429')) {
+        return 'KV error: Redis/Upstash request quota exceeded.';
+    }
+    if (lower.includes('archived') || lower.includes('paused') || lower.includes('not found') || lower.includes('enotfound') || lower.includes('fetch failed')) {
+        return 'KV error: Database unreachable (may be paused/archived in Vercel Storage or Upstash).';
+    }
+    if (lower.includes('wrongtype')) {
+        return 'KV error: Unexpected Redis key type (WRONGTYPE).';
+    }
+    return `KV error: ${msg.replace(/https?:\/\/\S+/g, '[url]').slice(0, 140)}`;
+}
+
 async function fetchAllRecordsAndStats() {
+    if (!process.env.KV_REST_API_URL || !process.env.KV_REST_API_TOKEN) {
+        throw new Error('Missing required environment variables: KV_REST_API_URL or KV_REST_API_TOKEN');
+    }
+
     const nowMs = Date.now();
     const [licenseKeys, trialKeys, reqKeys, system_config] = await Promise.all([
         kv.keys('license:*'),
@@ -216,9 +264,9 @@ async function fetchAllRecordsAndStats() {
     const licenses: Record<string, any> = {};
 
     if (licenseKeys.length > 0) {
-        const licenseValues = await kv.mget<any[]>(...licenseKeys);
+        const licenseValues = await mgetChunked(licenseKeys);
         licenseKeys.forEach((key, i) => {
-            const data = licenseValues[i];
+            const data = safeParseRecord(licenseValues[i]);
             if (data) {
                 licenses[key.replace('license:', '')] = enrichRecord(data, 'license', nowMs);
             }
@@ -226,9 +274,9 @@ async function fetchAllRecordsAndStats() {
     }
 
     if (trialKeys.length > 0) {
-        const trialValues = await kv.mget<any[]>(...trialKeys);
+        const trialValues = await mgetChunked(trialKeys);
         trialKeys.forEach((key, i) => {
-            const data = trialValues[i];
+            const data = safeParseRecord(trialValues[i]);
             if (data) {
                 licenses[key] = enrichRecord(data, 'trial', nowMs);
             }
@@ -237,8 +285,9 @@ async function fetchAllRecordsAndStats() {
 
     let pendingRequestsCount = 0;
     if (reqKeys.length > 0) {
-        const reqValues = await kv.mget<any[]>(...reqKeys);
-        reqValues.forEach((r) => {
+        const reqValues = await mgetChunked(reqKeys);
+        reqValues.forEach((raw) => {
+            const r = safeParseRecord(raw);
             if (r && r.status !== 'approved') pendingRequestsCount += 1;
         });
     }
@@ -502,6 +551,6 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
         return res.status(400).json({ error: 'Invalid action' });
     } catch (err) {
         console.error('Manage license server error:', err);
-        return res.status(500).json({ error: 'Internal server error' });
+        return res.status(500).json({ error: sanitizeKvError(err) });
     }
 }
