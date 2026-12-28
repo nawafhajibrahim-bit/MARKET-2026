@@ -19,7 +19,10 @@ import {
   Settings,
   Star,
   MessageCircle,
-  Zap
+  Zap,
+  Activity,
+  Clock,
+  SlidersHorizontal
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
@@ -28,12 +31,11 @@ export const Admin = () => {
   const { i18n } = useTranslation();
   const isAr = i18n.language.startsWith('ar');
 
-  const [isAuthenticatedOwner, setIsAuthenticatedOwner] = useState(() => localStorage.getItem('sm_owner_auth') === 'true');
-  const [ownerUsername, setOwnerUsername] = useState('');
-  const [ownerPassword, setOwnerPassword] = useState('');
-
   const [adminSecret, setAdminSecret] = useState(() => localStorage.getItem('sm_developer_secret') || '');
+  const [isAuthenticatedOwner, setIsAuthenticatedOwner] = useState(() => !!localStorage.getItem('sm_developer_secret'));
   const [tempSecretInput, setTempSecretInput] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [authChecking, setAuthChecking] = useState(false);
   const [merchantName, setMerchantName] = useState('');
   const [merchantPhone, setMerchantPhone] = useState('');
   const [durationMonths, setDurationMonths] = useState(12);
@@ -41,6 +43,20 @@ export const Admin = () => {
   const [loading, setLoading] = useState(false);
   const [listLoading, setListLoading] = useState(false);
   const [licensesList, setLicensesList] = useState<Record<string, any>>({});
+  const [serverStats, setServerStats] = useState<any | null>(null);
+  const [billingConfig, setBillingConfig] = useState<{
+    free_access_enabled: boolean;
+    billing_mode: 'trial' | 'paid_only' | 'annual_promo';
+    trial_duration_days: number;
+    default_plan_duration_days: number;
+    updated_at?: string;
+  }>({
+    free_access_enabled: true,
+    billing_mode: 'trial',
+    trial_duration_days: 30,
+    default_plan_duration_days: 365
+  });
+  const [configSaving, setConfigSaving] = useState(false);
   
   // Tabs & Requests State
   const [activeTab, setActiveTab] = useState<'licenses' | 'requests' | 'feedbacks' | 'settings'>('licenses');
@@ -70,19 +86,20 @@ export const Admin = () => {
   const [editMerchantName, setEditMerchantName] = useState('');
   const [editMerchantPhone, setEditMerchantPhone] = useState('');
   const [editStatus, setEditStatus] = useState('active');
+  const [editPlanType, setEditPlanType] = useState<'annual' | 'trial' | 'custom'>('annual');
   const [editMaxDevices, setEditMaxDevices] = useState(1);
   const [editExpiryDate, setEditExpiryDate] = useState('');
 
   // Automatically load licenses on mount if secret is already saved
   useEffect(() => {
     if (adminSecret && isAuthenticatedOwner) {
-      fetchLicensesList();
-      fetchRequestsList();
+      fetchLicensesList(adminSecret);
+      fetchRequestsList(adminSecret);
       fetchFeedbacks();
       fetchDevConfig();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isAuthenticatedOwner]);
+  }, []);
 
   const fetchFeedbacks = async () => {
     try {
@@ -149,8 +166,13 @@ export const Admin = () => {
     setLoading(true);
 
     const licenseKey = generateLicense();
-    const expiryDate = new Date();
-    expiryDate.setMonth(expiryDate.getMonth() + Number(durationMonths));
+    const now = new Date();
+    const expiryDate = new Date(now);
+    if (Number(durationMonths) === 12) {
+      expiryDate.setDate(expiryDate.getDate() + (billingConfig.default_plan_duration_days || 365));
+    } else {
+      expiryDate.setMonth(expiryDate.getMonth() + Number(durationMonths));
+    }
 
     try {
       const res = await fetch('/api/manage-license', {
@@ -160,10 +182,13 @@ export const Admin = () => {
         },
         body: JSON.stringify({
           admin_secret: adminSecret,
-          timestamp: new Date().toISOString(),
+          timestamp: now.toISOString(),
           license_key: licenseKey,
+          starts_at: now.toISOString(),
           expiry_date: expiryDate.toISOString(),
           status: 'active',
+          subscription_status: 'active',
+          plan_type: Number(durationMonths) === 12 ? 'annual' : 'custom',
           merchant_name: merchantName,
           phone: merchantPhone,
           max_devices: Number(maxDevices)
@@ -200,13 +225,14 @@ export const Admin = () => {
     }
   };
 
-  async function fetchLicensesList(overrideSecret?: string) {
-    const secretToUse = overrideSecret || adminSecret;
+  async function fetchLicensesList(overrideSecret?: string): Promise<boolean> {
+    const secretToUse = (overrideSecret ?? adminSecret).trim();
     if (!secretToUse) {
-      alert(isAr ? 'يرجى إدخال رمز الأدمن أولاً لجلب التراخيص' : 'Please enter admin secret first');
-      return;
+      setAuthError(isAr ? 'يرجى إدخال رمز المالك السري أولاً.' : 'Please enter ADMIN_SECRET first.');
+      return false;
     }
     setListLoading(true);
+    setAuthError('');
     try {
       const res = await fetch('/api/manage-license', {
         method: 'POST',
@@ -217,21 +243,66 @@ export const Admin = () => {
           timestamp: new Date().toISOString()
         })
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok && data.success) {
         setLicensesList(data.licenses || {});
-        if (typeof data.trial_enabled === 'boolean') {
+        if (data.stats) setServerStats(data.stats);
+        if (data.system_config) {
+          setBillingConfig(data.system_config);
+          setGlobalTrialEnabled(!!data.system_config.free_access_enabled);
+        } else if (typeof data.trial_enabled === 'boolean') {
           setGlobalTrialEnabled(data.trial_enabled);
         }
-        localStorage.setItem('sm_developer_secret', adminSecret);
+        setAdminSecret(secretToUse);
+        setIsAuthenticatedOwner(true);
+        localStorage.setItem('sm_developer_secret', secretToUse);
+        localStorage.setItem('sm_owner_auth', 'true');
+        return true;
       } else {
-        alert(data.error || 'Failed to fetch licenses');
+        const msg = data.error || (isAr ? 'تعذّر التحقق من رمز المالك.' : 'Failed to verify owner secret.');
+        if (res.status === 401 || res.status === 500) {
+          handleLogout();
+          setAuthError(msg);
+        } else {
+          alert(msg);
+        }
+        return false;
       }
     } catch (err) {
       console.error(err);
-      alert('Network error fetching licenses');
+      setAuthError(isAr ? 'خطأ في الاتصال بالخادم.' : 'Network error fetching licenses.');
+      return false;
     } finally {
       setListLoading(false);
+    }
+  }
+
+  async function saveBillingConfig(nextConfig = billingConfig) {
+    if (!adminSecret) return;
+    setConfigSaving(true);
+    try {
+      const res = await fetch('/api/manage-license', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          admin_secret: adminSecret,
+          action: 'save-config',
+          config: nextConfig
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success && data.system_config) {
+        setBillingConfig(data.system_config);
+        setGlobalTrialEnabled(!!data.system_config.free_access_enabled);
+        alert(isAr ? 'تم حفظ إعدادات الاشتراك بنجاح!' : 'Billing settings saved successfully!');
+      } else {
+        alert(data.error || 'Failed to save billing config');
+      }
+    } catch (err) {
+      console.error(err);
+      alert(isAr ? 'خطأ في الاتصال أثناء حفظ الإعدادات.' : 'Network error saving config');
+    } finally {
+      setConfigSaving(false);
     }
   }
 
@@ -247,15 +318,57 @@ export const Admin = () => {
           enabled: enable
         })
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok && data.success) {
         setGlobalTrialEnabled(data.trial_enabled);
+        if (data.system_config) setBillingConfig(data.system_config);
       } else {
         alert(data.error || 'Failed to update trial status');
       }
     } catch (err) {
       console.error(err);
       alert('Network error updating trial status');
+    }
+  }
+
+  async function handleExtendAnnual(key: string, value: any) {
+    const annualDays = billingConfig.default_plan_duration_days || 365;
+    if (
+      !window.confirm(
+        isAr
+          ? `تأكيد تفعيل/تمديد الاشتراك السنوي (${annualDays} يوماً) لـ "${value.merchant_name || key}"؟`
+          : `Confirm activating/extending annual plan (${annualDays} days) for "${value.merchant_name || key}"?`
+      )
+    ) {
+      return;
+    }
+    setLoading(true);
+    try {
+      const res = await fetch('/api/manage-license', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          admin_secret: adminSecret,
+          action: 'extend-annual',
+          license_key: key,
+          days: annualDays,
+          merchant_name: value.merchant_name,
+          phone: value.phone,
+          max_devices: value.max_devices,
+          timestamp: new Date().toISOString()
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        await fetchLicensesList();
+      } else {
+        alert(data.error || 'Failed to extend annual plan');
+      }
+    } catch (err) {
+      console.error(err);
+      alert('Network error, action failed');
+    } finally {
+      setLoading(false);
     }
   }
 
@@ -334,7 +447,8 @@ export const Admin = () => {
     setEditingLicenseKey(key);
     setEditMerchantName(license.merchant_name || '');
     setEditMerchantPhone(license.phone || '');
-    setEditStatus(license.status || 'active');
+    setEditStatus(license.subscription_status || license.status || 'active');
+    setEditPlanType(license.plan_type === 'trial' || license.plan_type === 'custom' ? license.plan_type : 'annual');
     setEditMaxDevices(license.max_devices || 1);
     
     // Format date for <input type="date" />
@@ -407,7 +521,9 @@ export const Admin = () => {
           action: 'save',
           license_key: editingLicenseKey,
           expiry_date: expiryIso,
-          status: editStatus,
+          status: editStatus === 'expired' ? 'active' : editStatus,
+          subscription_status: editStatus,
+          plan_type: editPlanType,
           merchant_name: editMerchantName,
           phone: editMerchantPhone,
           max_devices: Number(editMaxDevices),
@@ -501,8 +617,14 @@ export const Admin = () => {
 
   const handleLogout = () => {
     localStorage.removeItem('sm_developer_secret');
+    localStorage.removeItem('sm_owner_auth');
     setAdminSecret('');
+    setIsAuthenticatedOwner(false);
     setLicensesList({});
+    setPendingRequests([]);
+    setFeedbacks([]);
+    setServerStats(null);
+    setTempSecretInput('');
   };
 
   const copyToClipboard = (text: string) => {
@@ -533,110 +655,63 @@ export const Admin = () => {
   const filteredLicenses = Object.entries(licensesList).filter(([key, value]) => {
     const matchSearch = 
       key.toLowerCase().includes(searchQuery.toLowerCase()) || 
-      (value.merchant_name && value.merchant_name.toLowerCase().includes(searchQuery.toLowerCase()));
+      (value.merchant_name && value.merchant_name.toLowerCase().includes(searchQuery.toLowerCase())) ||
+      (value.phone && value.phone.toLowerCase().includes(searchQuery.toLowerCase()));
 
-    const isExpired = new Date() > new Date(value.expiry_date);
+    const expiryIso = value.expires_at || value.expiry_date;
+    const isExpired = expiryIso ? new Date() > new Date(expiryIso) : false;
+    const subStatus = value.subscription_status || value.status;
     
     if (statusFilter === 'all') return matchSearch;
-    if (statusFilter === 'active') return matchSearch && value.status === 'active' && !isExpired;
-    if (statusFilter === 'expired') return matchSearch && isExpired;
-    if (statusFilter === 'suspended') return matchSearch && value.status === 'suspended';
+    if (statusFilter === 'paid') return matchSearch && value.type !== 'trial';
+    if (statusFilter === 'trial') return matchSearch && value.type === 'trial';
+    if (statusFilter === 'online') return matchSearch && !!value.is_online;
+    if (statusFilter === 'active') return matchSearch && subStatus === 'active' && !isExpired;
+    if (statusFilter === 'expired') return matchSearch && (isExpired || subStatus === 'expired');
+    if (statusFilter === 'pending_review') return matchSearch && subStatus === 'pending_review';
+    if (statusFilter === 'suspended') return matchSearch && (subStatus === 'suspended' || value.status === 'suspended');
     if (statusFilter === 'disabled') return matchSearch && value.status === 'disabled';
     return matchSearch;
   });
 
-  // Stats Calculation
-  const totalSubscribers = Object.keys(licensesList).length;
-  const activeSubscribers = Object.values(licensesList).filter(
-    (l) => l.status === 'active' && new Date() <= new Date(l.expiry_date)
+  // Separated Stats Calculation (prefers server-computed KV stats)
+  const localRecords = Object.values(licensesList);
+  const totalSubscribers = serverStats?.total_records ?? localRecords.length;
+  const paidActiveCount = serverStats?.paid_active ?? localRecords.filter(
+    (l) => l.type !== 'trial' && (l.subscription_status || l.status) === 'active' && new Date() <= new Date(l.expires_at || l.expiry_date)
   ).length;
-  const expiredSubscribers = Object.values(licensesList).filter(
-    (l) => new Date() > new Date(l.expiry_date)
+  const paidTotalCount = serverStats?.paid_total ?? localRecords.filter((l) => l.type !== 'trial').length;
+  const trialActiveCount = serverStats?.trial_active ?? localRecords.filter(
+    (l) => l.type === 'trial' && (l.subscription_status || l.status) === 'active' && new Date() <= new Date(l.expires_at || l.expiry_date)
   ).length;
-  const activatedDevices = Object.values(licensesList).reduce(
+  const trialTotalCount = serverStats?.trial_total ?? localRecords.filter((l) => l.type === 'trial').length;
+  const expiredSubscribers = serverStats?.total_expired ?? localRecords.filter(
+    (l) => new Date() > new Date(l.expires_at || l.expiry_date)
+  ).length;
+  const suspendedSubscribers = serverStats?.total_suspended ?? localRecords.filter(
+    (l) => l.status === 'suspended' || l.subscription_status === 'suspended'
+  ).length;
+  const onlineNowCount = serverStats?.online_now_15m ?? localRecords.filter((l) => !!l.is_online).length;
+  const pendingRequestsCount = serverStats?.pending_requests ?? pendingRequests.filter((r) => r.status !== 'approved').length;
+  const activatedDevices = serverStats?.activated_devices ?? localRecords.reduce(
     (acc, curr) => acc + (curr.activated_devices ? curr.activated_devices.length : 0), 0
   );
 
-  // Render Login state
-  if (!isAuthenticatedOwner) {
-    const handleOwnerLogin = (e: React.FormEvent) => {
+  // Render secure owner login state (verified ONLY against Vercel ADMIN_SECRET on server)
+  if (!isAuthenticatedOwner || !adminSecret) {
+    const handleOwnerSecretSubmit = async (e: React.FormEvent) => {
       e.preventDefault();
-      const u = ownerUsername.trim().toLowerCase();
-      const p = ownerPassword.trim();
-      
-      // Strict credentials for owner: admin / admin1984
-      if ((u === 'admin' || u === 'developer') && p === 'admin1984') {
-        setIsAuthenticatedOwner(true);
-        localStorage.setItem('sm_owner_auth', 'true');
-        
-        const secret = 'admin1984';
-        setAdminSecret(secret);
-        localStorage.setItem('sm_developer_secret', secret);
-        fetchLicensesList(secret);
+      const secret = tempSecretInput.trim();
+      if (!secret) return;
+      setAuthChecking(true);
+      const ok = await fetchLicensesList(secret);
+      setAuthChecking(false);
+      if (ok) {
         fetchRequestsList(secret);
-        fetchFeedbacks();
         fetchDevConfig();
-      } else {
-        alert(isAr ? 'اسم المستخدم أو كلمة المرور غير صحيحة' : 'Invalid username or password');
       }
     };
 
-    return (
-      <div className="flex items-center justify-center min-h-[70vh] px-4">
-        <div className="bg-white dark:bg-[#1f2028] p-8 rounded-2xl shadow-xl border border-black/10 dark:border-white/10 w-full max-w-md space-y-6 text-center animate-in fade-in zoom-in duration-300">
-          <div className="mx-auto w-16 h-16 bg-purple-500/10 flex items-center justify-center rounded-full text-[var(--color-primary)]">
-            <UserCheck size={40} />
-          </div>
-          <div>
-            <h2 className="text-2xl font-bold mb-2">
-              {isAr ? 'تسجيل دخول المالك' : 'Owner Login'}
-            </h2>
-            <p className="text-sm opacity-60">
-              {isAr ? 'الرجاء إدخال بيانات الدخول الخاصة بالمالك.' : 'Please enter owner credentials.'}
-            </p>
-          </div>
-          
-          <form onSubmit={handleOwnerLogin} className="space-y-4">
-            <div className="relative">
-              <input 
-                type="text"
-                required
-                value={ownerUsername}
-                onChange={(e) => setOwnerUsername(e.target.value)}
-                className="w-full pl-10 pr-4 py-3 rounded-xl bg-black/5 dark:bg-white/5 border border-transparent focus:border-[var(--color-primary)] focus:bg-transparent outline-none transition-all text-center font-bold tracking-wider"
-                placeholder={isAr ? 'اسم المستخدم' : 'Username'}
-              />
-              <Users className="absolute left-3.5 top-3.5 opacity-40" size={18} />
-            </div>
-            <div className="relative">
-              <input 
-                type="password"
-                required
-                value={ownerPassword}
-                onChange={(e) => setOwnerPassword(e.target.value)}
-                className="w-full pl-10 pr-4 py-3 rounded-xl bg-black/5 dark:bg-white/5 border border-transparent focus:border-[var(--color-primary)] focus:bg-transparent outline-none transition-all text-center font-bold tracking-wider"
-                placeholder={isAr ? 'كلمة المرور' : 'Password'}
-              />
-              <KeyRound className="absolute left-3.5 top-3.5 opacity-40" size={18} />
-            </div>
-            <button
-              type="submit"
-              className="w-full py-3 bg-[var(--color-primary)] hover:brightness-110 text-white rounded-xl active:scale-95 transition-all font-bold cursor-pointer shadow-md shadow-purple-500/20"
-            >
-              {isAr ? 'تسجيل الدخول' : 'Login'}
-            </button>
-          </form>
-          <div className="pt-4 border-t border-black/5 dark:border-white/5 mt-4">
-            <Link to="/" className="text-xs text-[var(--color-primary)] font-bold hover:underline inline-flex items-center gap-1">
-              {isAr ? 'العودة للبرنامج الرئيسي ↩️' : 'Go back to POS App ↩️'}
-            </Link>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  if (!adminSecret) {
     return (
       <div className="flex items-center justify-center min-h-[70vh] px-4">
         <div className="bg-white dark:bg-[#1f2028] p-8 rounded-2xl shadow-xl border border-black/10 dark:border-white/10 w-full max-w-md space-y-6 text-center animate-in fade-in zoom-in duration-300">
@@ -645,25 +720,16 @@ export const Admin = () => {
           </div>
           <div>
             <h2 className="text-2xl font-bold mb-2">
-              {isAr ? 'بوابة التحكم الآمنة' : 'Secure Admin Portal'}
+              {isAr ? 'بوابة المالك الآمنة' : 'Secure Owner Portal'}
             </h2>
             <p className="text-sm opacity-60">
-              {isAr ? 'الرجاء إدخال رمز المطور السري لإدارة المشتركين.' : 'Enter developer secret to manage subscribers.'}
+              {isAr
+                ? 'أدخل الرمز السري المضبوط في متغير البيئة ADMIN_SECRET على Vercel.'
+                : 'Enter the ADMIN_SECRET configured in Vercel Environment Variables.'}
             </p>
           </div>
           
-          <form onSubmit={(e) => { 
-            e.preventDefault(); 
-            const secret = tempSecretInput.trim();
-            if (secret === 'admin1984' || secret === (import.meta.env.VITE_DEV_MASTER_SECRET || 'admin1984')) {
-              setAdminSecret(secret);
-              localStorage.setItem('sm_developer_secret', secret);
-              fetchLicensesList(secret);
-              fetchRequestsList(secret);
-            } else {
-              alert(isAr ? 'الرمز السري غير صحيح' : 'Invalid secret');
-            }
-          }} className="space-y-4">
+          <form onSubmit={handleOwnerSecretSubmit} className="space-y-4">
             <div className="relative">
               <input 
                 type="password"
@@ -671,15 +737,21 @@ export const Admin = () => {
                 value={tempSecretInput}
                 onChange={(e) => setTempSecretInput(e.target.value)}
                 className="w-full pl-10 pr-4 py-3 rounded-xl bg-black/5 dark:bg-white/5 border border-transparent focus:border-[var(--color-primary)] focus:bg-transparent outline-none transition-all text-center font-mono font-bold tracking-wider"
-                placeholder={isAr ? 'أدخل الرمز السري' : 'Enter Secret'}
+                placeholder={isAr ? 'أدخل ADMIN_SECRET' : 'Enter ADMIN_SECRET'}
               />
               <KeyRound className="absolute left-3.5 top-3.5 opacity-40" size={18} />
             </div>
+            {authError && (
+              <p className="text-xs font-bold text-red-500 bg-red-500/10 border border-red-500/20 rounded-xl p-2.5">
+                {authError}
+              </p>
+            )}
             <button
               type="submit"
-              className="w-full py-3 bg-[var(--color-primary)] hover:brightness-110 text-white rounded-xl active:scale-95 transition-all font-bold cursor-pointer shadow-md shadow-purple-500/20"
+              disabled={authChecking}
+              className="w-full py-3 bg-[var(--color-primary)] hover:brightness-110 text-white rounded-xl active:scale-95 transition-all font-bold cursor-pointer shadow-md shadow-purple-500/20 disabled:opacity-50"
             >
-              {isAr ? '🔑 دخول سحابي آمن' : '🔑 Secure Cloud Login'}
+              {authChecking ? (isAr ? 'جاري التحقق...' : 'Verifying...') : (isAr ? '🔑 دخول سحابي آمن' : '🔑 Secure Cloud Login')}
             </button>
           </form>
           <div className="pt-4 border-t border-black/5 dark:border-white/5 mt-4">
@@ -794,79 +866,158 @@ export const Admin = () => {
 
       {activeTab === 'licenses' && (
         <>
-          {/* Stats Overview */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
-            <div className="bg-white dark:bg-[#1f2028] p-5 rounded-2xl shadow-sm border border-black/10 dark:border-white/10 flex items-center gap-4 transition-all hover:-translate-y-0.5 duration-200">
-              <div className="p-3 bg-purple-500/10 text-[var(--color-primary)] rounded-xl">
-                <Users size={24} />
+          {/* Separated Stats Overview */}
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 mb-6">
+            <div className="bg-white dark:bg-[#1f2028] p-4 rounded-2xl shadow-sm border border-black/10 dark:border-white/10 flex items-center gap-3">
+              <div className="p-2.5 bg-purple-500/10 text-[var(--color-primary)] rounded-xl shrink-0">
+                <Users size={20} />
               </div>
-              <div>
-                <p className="text-xs font-medium text-gray-500">{isAr ? 'إجمالي المشتركين' : 'Total Subscribers'}</p>
-                <h4 className="text-2xl font-extrabold mt-0.5">{totalSubscribers}</h4>
-              </div>
-            </div>
-
-            <div className="bg-white dark:bg-[#1f2028] p-5 rounded-2xl shadow-sm border border-black/10 dark:border-white/10 flex items-center gap-4 transition-all hover:-translate-y-0.5 duration-200">
-              <div className="p-3 bg-green-500/10 text-green-500 rounded-xl">
-                <UserCheck size={24} />
-              </div>
-              <div>
-                <p className="text-xs font-medium text-gray-500">{isAr ? 'المشتركين النشطين' : 'Active Licenses'}</p>
-                <h4 className="text-2xl font-extrabold mt-0.5">{activeSubscribers}</h4>
+              <div className="min-w-0">
+                <p className="text-[11px] font-medium text-gray-500 truncate">{isAr ? 'إجمالي السجلات' : 'Total Records'}</p>
+                <h4 className="text-xl font-extrabold">{totalSubscribers}</h4>
+                <p className="text-[10px] text-gray-400">{paidTotalCount} {isAr ? 'مدفوع' : 'paid'} / {trialTotalCount} {isAr ? 'تجريبي' : 'trial'}</p>
               </div>
             </div>
 
-            <div className="bg-white dark:bg-[#1f2028] p-5 rounded-2xl shadow-sm border border-black/10 dark:border-white/10 flex items-center gap-4 transition-all hover:-translate-y-0.5 duration-200">
-              <div className="p-3 bg-red-500/10 text-red-500 rounded-xl">
-                <Ban size={24} />
+            <div className="bg-white dark:bg-[#1f2028] p-4 rounded-2xl shadow-sm border border-black/10 dark:border-white/10 flex items-center gap-3">
+              <div className="p-2.5 bg-emerald-500/10 text-emerald-500 rounded-xl shrink-0">
+                <UserCheck size={20} />
               </div>
-              <div>
-                <p className="text-xs font-medium text-gray-500">{isAr ? 'الاشتراكات المنتهية' : 'Expired Licenses'}</p>
-                <h4 className="text-2xl font-extrabold mt-0.5">{expiredSubscribers}</h4>
+              <div className="min-w-0">
+                <p className="text-[11px] font-medium text-gray-500 truncate">{isAr ? 'مدفوع نشط' : 'Active Paid'}</p>
+                <h4 className="text-xl font-extrabold">{paidActiveCount}</h4>
+                <p className="text-[10px] text-gray-400">{activatedDevices} {isAr ? 'أجهزة مفعّلة' : 'devices'}</p>
               </div>
             </div>
 
-            <div className="bg-white dark:bg-[#1f2028] p-5 rounded-2xl shadow-sm border border-black/10 dark:border-white/10 flex items-center gap-4 transition-all hover:-translate-y-0.5 duration-200">
-              <div className="p-3 bg-blue-500/10 text-blue-500 rounded-xl">
-                <Laptop size={24} />
+            <div className="bg-white dark:bg-[#1f2028] p-4 rounded-2xl shadow-sm border border-black/10 dark:border-white/10 flex items-center gap-3">
+              <div className="p-2.5 bg-blue-500/10 text-blue-500 rounded-xl shrink-0">
+                <Zap size={20} />
               </div>
-              <div>
-                <p className="text-xs font-medium text-gray-500">{isAr ? 'الأجهزة المفعلة' : 'Activated Devices'}</p>
-                <h4 className="text-2xl font-extrabold mt-0.5">{activatedDevices}</h4>
+              <div className="min-w-0">
+                <p className="text-[11px] font-medium text-gray-500 truncate">{isAr ? 'تجريبي نشط' : 'Active Trial'}</p>
+                <h4 className="text-xl font-extrabold">{trialActiveCount}</h4>
+                <p className="text-[10px] text-gray-400">{billingConfig.trial_duration_days} {isAr ? 'يوماً' : 'days'}</p>
+              </div>
+            </div>
+
+            <div className="bg-white dark:bg-[#1f2028] p-4 rounded-2xl shadow-sm border border-black/10 dark:border-white/10 flex items-center gap-3">
+              <div className="p-2.5 bg-red-500/10 text-red-500 rounded-xl shrink-0">
+                <Ban size={20} />
+              </div>
+              <div className="min-w-0">
+                <p className="text-[11px] font-medium text-gray-500 truncate">{isAr ? 'منتهي / موقوف' : 'Expired / Susp.'}</p>
+                <h4 className="text-xl font-extrabold">{expiredSubscribers}</h4>
+                <p className="text-[10px] text-gray-400">{suspendedSubscribers} {isAr ? 'موقوف' : 'suspended'}</p>
+              </div>
+            </div>
+
+            <div className="bg-white dark:bg-[#1f2028] p-4 rounded-2xl shadow-sm border border-black/10 dark:border-white/10 flex items-center gap-3">
+              <div className="p-2.5 bg-green-500/10 text-green-600 rounded-xl shrink-0">
+                <Activity size={20} />
+              </div>
+              <div className="min-w-0">
+                <p className="text-[11px] font-medium text-gray-500 truncate">{isAr ? 'متصل الآن (15د)' : 'Online (15m)'}</p>
+                <h4 className="text-xl font-extrabold">{onlineNowCount}</h4>
+                <p className="text-[10px] text-gray-400">{isAr ? 'heartbeat خفيف' : 'throttled'}</p>
+              </div>
+            </div>
+
+            <div className="bg-white dark:bg-[#1f2028] p-4 rounded-2xl shadow-sm border border-black/10 dark:border-white/10 flex items-center gap-3">
+              <div className="p-2.5 bg-amber-500/10 text-amber-500 rounded-xl shrink-0">
+                <Clock size={20} />
+              </div>
+              <div className="min-w-0">
+                <p className="text-[11px] font-medium text-gray-500 truncate">{isAr ? 'طلبات معلّقة' : 'Pending Req.'}</p>
+                <h4 className="text-xl font-extrabold">{pendingRequestsCount}</h4>
+                <p className="text-[10px] text-gray-400">{isAr ? 'قيد المراجعة' : 'to review'}</p>
               </div>
             </div>
           </div>
 
-          {/* Global Trial Status Banner & Control */}
-          <div className="bg-white dark:bg-[#1f2028] p-4.5 rounded-2xl shadow-sm border border-black/10 dark:border-white/10 flex flex-col sm:flex-row items-center justify-between gap-4 mb-6">
-            <div className="flex items-center gap-3">
-              <div className={`p-3 rounded-xl ${globalTrialEnabled ? 'bg-emerald-500/10 text-emerald-600' : 'bg-red-500/10 text-red-600'}`}>
-                <Zap size={24} />
+          {/* Central Billing & Trial Config Panel */}
+          <div className="bg-white dark:bg-[#1f2028] p-5 rounded-2xl shadow-sm border border-black/10 dark:border-white/10 space-y-4 mb-6">
+            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className={`p-2.5 rounded-xl ${globalTrialEnabled && billingConfig.billing_mode !== 'paid_only' ? 'bg-emerald-500/10 text-emerald-600' : 'bg-red-500/10 text-red-600'}`}>
+                  <SlidersHorizontal size={22} />
+                </div>
+                <div>
+                  <h4 className="font-bold text-sm">
+                    {isAr ? 'التحكم المركزي في خطة الاشتراك والتسجيل المجاني' : 'Central Billing & Free Access Control'}
+                  </h4>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    {billingConfig.free_access_enabled && billingConfig.billing_mode !== 'paid_only'
+                      ? (isAr
+                          ? `✅ التسجيل المجاني الجديد مفعّل (الوضع: ${billingConfig.billing_mode === 'annual_promo' ? 'عرض سنوي' : `تجريبي ${billingConfig.trial_duration_days} يوماً`}).`
+                          : `✅ New free registration active (mode: ${billingConfig.billing_mode}).`)
+                      : (isAr
+                          ? '⛔ التسجيل المجاني الجديد متوقف — يُحفظ وصول المشتركين والتجارب السارية ولا يتأثرون.'
+                          : '⛔ New free registration paused — existing active subscribers/trials remain unaffected.')}
+                  </p>
+                </div>
               </div>
-              <div>
-                <h4 className="font-bold text-sm">
-                  {isAr ? 'حالة الفترة المجانية التلقائية (سنة كاملة مجاناً للجميع)' : 'Automatic 1-Year Free Trial Status'}
-                </h4>
-                <p className="text-xs text-gray-500 mt-0.5">
-                  {globalTrialEnabled 
-                    ? (isAr ? '✅ الفترة المجانية مفعلة حالياً - يحصل أي مستخدم جديد على سنة كاملة مجاناً تلقائياً.' : '✅ Trial active - new users get 1 full year free.')
-                    : (isAr ? '⛔ الفترة المجانية متوقفة حالياً - يُلزم المستخدمون الجدد بالتفعيل اليدوي عبر مفتاح ترخيص.' : '⛔ Trial disabled - users must activate with license key.')}
-                </p>
-              </div>
+
+              <button
+                onClick={() => toggleGlobalTrial(!globalTrialEnabled)}
+                className={`px-4 py-2 rounded-xl font-bold text-xs transition-all flex items-center gap-2 cursor-pointer shadow-sm active:scale-95 shrink-0 ${
+                  globalTrialEnabled
+                    ? 'bg-red-500/10 text-red-600 hover:bg-red-500 hover:text-white border border-red-500/20'
+                    : 'bg-emerald-600 text-white hover:bg-emerald-500 shadow-emerald-600/20'
+                }`}
+              >
+                {globalTrialEnabled
+                  ? (isAr ? '🔴 إيقاف التسجيل المجاني الجديد' : '🔴 Pause New Free Access')
+                  : (isAr ? '🟢 فتح التسجيل المجاني الجديد' : '🟢 Enable New Free Access')}
+              </button>
             </div>
 
-            <button
-              onClick={() => toggleGlobalTrial(!globalTrialEnabled)}
-              className={`px-5 py-2.5 rounded-xl font-bold text-xs transition-all flex items-center gap-2 cursor-pointer shadow-sm active:scale-95 ${
-                globalTrialEnabled 
-                  ? 'bg-red-500/10 text-red-600 hover:bg-red-500 hover:text-white border border-red-500/20' 
-                  : 'bg-emerald-600 text-white hover:bg-emerald-500 shadow-emerald-600/20'
-              }`}
-            >
-              {globalTrialEnabled 
-                ? (isAr ? '🔴 إيقاف الفترة المجانية (إغلاق)' : '🔴 Disable Global Trial')
-                : (isAr ? '🟢 تشغيل الفترة المجانية (سنة)' : '🟢 Enable 1-Year Trial')}
-            </button>
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 pt-3 border-t border-black/5 dark:border-white/5 items-end">
+              <div>
+                <label className="block text-[11px] font-bold text-gray-500 mb-1">{isAr ? 'وضع الفوترة (billing_mode)' : 'Billing Mode'}</label>
+                <select
+                  value={billingConfig.billing_mode}
+                  onChange={(e) => setBillingConfig((c) => ({ ...c, billing_mode: e.target.value as 'trial' | 'paid_only' | 'annual_promo' }))}
+                  className="w-full p-2 rounded-xl bg-black/5 dark:bg-white/5 border border-transparent focus:border-[var(--color-primary)] outline-none text-xs font-semibold cursor-pointer"
+                >
+                  <option value="trial">{isAr ? 'تجريبي (trial - الافتراضي)' : 'Trial (default)'}</option>
+                  <option value="paid_only">{isAr ? 'مدفوع فقط (paid_only)' : 'Paid Only'}</option>
+                  <option value="annual_promo">{isAr ? 'عرض سنوي (annual_promo)' : 'Annual Promo'}</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-gray-500 mb-1">{isAr ? 'مدة التجربة الأولية (يوم)' : 'Trial Duration (Days)'}</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={3650}
+                  value={billingConfig.trial_duration_days}
+                  onChange={(e) => setBillingConfig((c) => ({ ...c, trial_duration_days: Math.max(1, Number(e.target.value) || 30) }))}
+                  className="w-full p-2 rounded-xl bg-black/5 dark:bg-white/5 border border-transparent focus:border-[var(--color-primary)] outline-none text-xs font-mono font-bold"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-gray-500 mb-1">{isAr ? 'مدة الاشتراك السنوي (يوم)' : 'Annual Plan (Days)'}</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={3650}
+                  value={billingConfig.default_plan_duration_days}
+                  onChange={(e) => setBillingConfig((c) => ({ ...c, default_plan_duration_days: Math.max(1, Number(e.target.value) || 365) }))}
+                  className="w-full p-2 rounded-xl bg-black/5 dark:bg-white/5 border border-transparent focus:border-[var(--color-primary)] outline-none text-xs font-mono font-bold"
+                />
+              </div>
+
+              <button
+                onClick={() => saveBillingConfig()}
+                disabled={configSaving}
+                className="w-full py-2 px-4 bg-[var(--color-primary)] hover:brightness-110 text-white rounded-xl text-xs font-bold cursor-pointer active:scale-95 transition-all disabled:opacity-50"
+              >
+                {configSaving ? (isAr ? 'جاري الحفظ...' : 'Saving...') : (isAr ? '💾 حفظ إعدادات النظام' : '💾 Save System Config')}
+              </button>
+            </div>
           </div>
 
           {/* Control Bar - Search & Filter */}
@@ -889,8 +1040,12 @@ export const Admin = () => {
                 className="w-full sm:w-auto p-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-transparent focus:border-[var(--color-primary)] outline-none text-sm cursor-pointer"
               >
                 <option value="all">{isAr ? 'جميع الحالات' : 'All Statuses'}</option>
+                <option value="paid">{isAr ? 'المشتركون المدفوعون فقط' : 'Paid Only'}</option>
+                <option value="trial">{isAr ? 'الفترة التجريبية فقط' : 'Trials Only'}</option>
+                <option value="online">{isAr ? '🟢 المتصلون حالياً (15د)' : '🟢 Online Now (15m)'}</option>
                 <option value="active">{isAr ? 'نشط فقط' : 'Active Only'}</option>
                 <option value="expired">{isAr ? 'منتهي الصلاحية فقط' : 'Expired Only'}</option>
+                <option value="pending_review">{isAr ? 'قيد المراجعة' : 'Pending Review'}</option>
                 <option value="suspended">{isAr ? 'موقوف مؤقتاً' : 'Suspended'}</option>
                 <option value="disabled">{isAr ? 'ملغى' : 'Disabled'}</option>
               </select>
@@ -935,12 +1090,25 @@ export const Admin = () => {
                         <tr key={key} className="hover:bg-black/[0.01] dark:hover:bg-white/[0.01] transition-colors">
                           <td className="px-4 py-4.5 font-bold text-base text-[var(--color-primary)]">
                             <div className="flex flex-col">
-                              <span className="font-bold text-gray-900 dark:text-white">
-                                {value.merchant_name || '---'}
-                              </span>
+                              <div className="flex items-center gap-1.5">
+                                {value.is_online && (
+                                  <span
+                                    className="w-2 h-2 rounded-full bg-green-500 animate-pulse shrink-0"
+                                    title={isAr ? 'متصل حالياً (آخر 15 دقيقة)' : 'Online (last 15m)'}
+                                  />
+                                )}
+                                <span className="font-bold text-gray-900 dark:text-white">
+                                  {value.merchant_name || '---'}
+                                </span>
+                              </div>
                               {value.phone && (
                                 <span className="text-xs text-gray-500 font-mono mt-0.5" dir="ltr">
                                   {value.phone}
+                                </span>
+                              )}
+                              {value.last_seen && (
+                                <span className="text-[10px] text-gray-400 font-normal mt-0.5">
+                                  {isAr ? 'آخر ظهور:' : 'Last seen:'} {new Date(value.last_seen).toLocaleString(isAr ? 'ar-EG' : 'en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
                                 </span>
                               )}
                             </div>
@@ -951,9 +1119,13 @@ export const Admin = () => {
                               <span className="bg-black/5 dark:bg-white/5 px-2.5 py-1 rounded-lg text-gray-700 dark:text-gray-300 font-semibold border border-black/5 dark:border-white/5 select-all">
                                 {key}
                               </span>
-                              {value.type === 'trial' && (
+                              {value.type === 'trial' ? (
                                 <span className="bg-blue-500/10 text-blue-600 px-2 py-0.5 rounded text-[10px] font-bold shrink-0">
                                   {isAr ? 'تجريبي' : 'Trial'}
+                                </span>
+                              ) : (
+                                <span className="bg-purple-500/10 text-[var(--color-primary)] px-2 py-0.5 rounded text-[10px] font-bold shrink-0">
+                                  {value.plan_type === 'annual' ? (isAr ? 'سنوي' : 'Annual') : (isAr ? 'مخصّص' : 'Custom')}
                                 </span>
                               )}
                               <button
@@ -997,18 +1169,26 @@ export const Admin = () => {
                           </td>
 
                           <td className="px-4 py-4.5 text-center">
-                            <span className={`inline-flex px-3 py-1 rounded-full text-xs font-bold border ${
-                              value.status === 'active' && !isExpired
-                                ? 'bg-green-500/10 text-green-600 border-green-500/10' 
-                                : value.status === 'suspended'
-                                ? 'bg-amber-500/10 text-amber-600 border-amber-500/10'
-                                : 'bg-red-500/10 text-red-600 border-red-500/10'
-                            }`}>
-                              {value.status === 'active' && !isExpired && (isAr ? 'نشط' : 'Active')}
-                              {value.status === 'active' && isExpired && (isAr ? 'منتهي' : 'Expired')}
-                              {value.status === 'suspended' && (isAr ? 'موقوف مؤقتاً' : 'Suspended')}
-                              {value.status === 'disabled' && (isAr ? 'ملغى' : 'Disabled')}
-                            </span>
+                            {(() => {
+                              const subStatus = value.subscription_status || (isExpired ? 'expired' : value.status);
+                              return (
+                                <span className={`inline-flex px-3 py-1 rounded-full text-xs font-bold border ${
+                                  subStatus === 'active' && !isExpired
+                                    ? 'bg-green-500/10 text-green-600 border-green-500/10'
+                                    : subStatus === 'pending_review'
+                                    ? 'bg-blue-500/10 text-blue-600 border-blue-500/10'
+                                    : subStatus === 'suspended'
+                                    ? 'bg-amber-500/10 text-amber-600 border-amber-500/10'
+                                    : 'bg-red-500/10 text-red-600 border-red-500/10'
+                                }`}>
+                                  {subStatus === 'active' && !isExpired && (isAr ? 'نشط' : 'Active')}
+                                  {(subStatus === 'expired' || (subStatus === 'active' && isExpired)) && (isAr ? 'منتهي' : 'Expired')}
+                                  {subStatus === 'pending_review' && (isAr ? 'قيد المراجعة' : 'Pending Review')}
+                                  {subStatus === 'suspended' && (isAr ? 'موقوف' : 'Suspended')}
+                                  {subStatus === 'disabled' && (isAr ? 'ملغى' : 'Disabled')}
+                                </span>
+                              );
+                            })()}
                           </td>
 
                           <td className="px-4 py-4.5 text-center">
@@ -1044,11 +1224,11 @@ export const Admin = () => {
                                   +6ش
                                 </button>
                                 <button
-                                  onClick={() => handleQuickExtend(key, value, 12)}
-                                  className="px-2 py-1 text-[10px] font-bold hover:bg-emerald-500 hover:text-white rounded-md transition-colors"
-                                  title="+1 Year"
+                                  onClick={() => handleExtendAnnual(key, value)}
+                                  className="px-2 py-1 text-[10px] font-bold bg-purple-500/10 text-[var(--color-primary)] hover:bg-[var(--color-primary)] hover:text-white rounded-md transition-colors cursor-pointer"
+                                  title={isAr ? `تفعيل/تمديد سنوي (+${billingConfig.default_plan_duration_days || 365} يوماً)` : 'Activate/Extend Annual (+365d)'}
                                 >
-                                  +1س
+                                  +{billingConfig.default_plan_duration_days || 365}ي
                                 </button>
                               </div>
                               <button
@@ -1436,8 +1616,23 @@ export const Admin = () => {
                   className="w-full px-4 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-transparent focus:border-[var(--color-primary)] outline-none text-sm cursor-pointer"
                 >
                   <option value="active">🟢 {isAr ? 'نشط' : 'Active'}</option>
+                  <option value="pending_review">🔵 {isAr ? 'قيد المراجعة' : 'Pending Review'}</option>
+                  <option value="expired">⚫ {isAr ? 'منتهي' : 'Expired'}</option>
                   <option value="suspended">🟡 {isAr ? 'موقوف مؤقتاً' : 'Suspended'}</option>
                   <option value="disabled">🔴 {isAr ? 'ملغى' : 'Disabled'}</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-sm font-semibold mb-1">{isAr ? 'نوع الخطة' : 'Plan Type'}</label>
+                <select
+                  value={editPlanType}
+                  onChange={(e) => setEditPlanType(e.target.value as 'annual' | 'trial' | 'custom')}
+                  className="w-full px-4 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 border border-transparent focus:border-[var(--color-primary)] outline-none text-sm cursor-pointer"
+                >
+                  <option value="annual">{isAr ? 'سنوي (365 يوماً)' : 'Annual (365 days)'}</option>
+                  <option value="trial">{isAr ? 'تجريبي' : 'Trial'}</option>
+                  <option value="custom">{isAr ? 'مخصّص' : 'Custom'}</option>
                 </select>
               </div>
 

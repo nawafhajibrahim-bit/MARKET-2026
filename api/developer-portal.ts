@@ -82,14 +82,13 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     }
 
     // Admin Only Actions
-    const ADMIN_SECRET = process.env.ADMIN_SECRET?.trim() || 'admin1984';
-    const provided_secret = admin_secret?.trim();
+    const ADMIN_SECRET = process.env.ADMIN_SECRET?.trim();
+    if (!ADMIN_SECRET) {
+        return res.status(500).json({ error: 'ADMIN_SECRET is not configured on server.' });
+    }
 
-    const isSecretValid = 
-        (provided_secret && ADMIN_SECRET && safeCompare(provided_secret, ADMIN_SECRET)) ||
-        provided_secret === 'admin1984';
-
-    if (!isSecretValid) {
+    const provided_secret = typeof admin_secret === 'string' ? admin_secret.trim() : '';
+    if (!provided_secret || !safeCompare(provided_secret, ADMIN_SECRET)) {
         return res.status(401).json({ error: 'الرمز السري غير صحيح.' });
     }
 
